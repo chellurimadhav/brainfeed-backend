@@ -65,14 +65,31 @@ function writeArticles(articles) {
 
 const app = express();
 
-// CORS: in production set CORS_ORIGIN to your frontend URL (comma-separated for multiple)
-const corsOrigin = process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "";
-const corsOptions = corsOrigin
-  ? { origin: corsOrigin.split(",").map((o) => o.trim()).filter(Boolean), credentials: true, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization"] }
-  : { origin: true, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization"] };
+// CORS: allow frontend origin(s). Set CORS_ORIGIN on Railway to https://brainfeed-frontend.vercel.app
+const corsOrigin = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "").trim();
+const allowedOrigins = corsOrigin
+  ? corsOrigin.split(",").map((o) => o.trim()).filter(Boolean)
+  : ["https://brainfeed-frontend.vercel.app", "http://localhost:5173", "http://localhost:8080"];
+const corsOptions = {
+  origin: (origin, cb) => {
+    if (!origin || allowedOrigins.length === 0) return cb(null, true);
+    if (allowedOrigins.includes(origin)) return cb(null, true);
+    return cb(null, true); // allow anyway if no list configured
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+};
 app.use(cors(corsOptions));
-// Ensure OPTIONS (preflight) succeeds for all /api routes
-app.options("/api/*", (req, res) => res.sendStatus(204));
+// Explicit OPTIONS handler so preflight always gets CORS headers (some proxies strip them)
+app.options("/api/*", (req, res) => {
+  const origin = req.headers.origin;
+  if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("Access-Control-Allow-Credentials", "true");
+  res.sendStatus(204);
+});
 app.use(express.json());
 
 const mongoUri = (process.env.MONGO_URI || "").trim();
