@@ -68,9 +68,11 @@ const app = express();
 // CORS: in production set CORS_ORIGIN to your frontend URL (comma-separated for multiple)
 const corsOrigin = process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "";
 const corsOptions = corsOrigin
-  ? { origin: corsOrigin.split(",").map((o) => o.trim()).filter(Boolean), credentials: true }
-  : { origin: true };
+  ? { origin: corsOrigin.split(",").map((o) => o.trim()).filter(Boolean), credentials: true, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization"] }
+  : { origin: true, methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization"] };
 app.use(cors(corsOptions));
+// Ensure OPTIONS (preflight) succeeds for all /api routes
+app.options("/api/*", (req, res) => res.sendStatus(204));
 app.use(express.json());
 
 const mongoUri = (process.env.MONGO_URI || "").trim();
