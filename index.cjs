@@ -65,34 +65,32 @@ function writeArticles(articles) {
 
 const app = express();
 
-// CORS: allow frontend origin(s). Set CORS_ORIGIN on Railway to https://brainfeed-frontend.vercel.app
+// CORS preflight FIRST – so OPTIONS always gets headers (Railway/proxies may not forward otherwise)
+app.use((req, res, next) => {
+  if (req.method !== "OPTIONS") return next();
+  const origin = req.headers.origin;
+  if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("Access-Control-Allow-Credentials", "true");
+  return res.sendStatus(204);
+});
+
+// CORS for non-OPTIONS: allow frontend. Set CORS_ORIGIN on Railway to https://brainfeed-frontend.vercel.app
 const corsOrigin = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "").trim();
 const allowedOrigins = corsOrigin
   ? corsOrigin.split(",").map((o) => o.trim()).filter(Boolean)
   : ["https://brainfeed-frontend.vercel.app", "http://localhost:5173", "http://localhost:8080"];
-const corsOptions = {
+app.use(cors({
   origin: (origin, cb) => {
     if (!origin || allowedOrigins.length === 0) return cb(null, true);
     if (allowedOrigins.includes(origin)) return cb(null, true);
-    return cb(null, true); // allow anyway if no list configured
+    return cb(null, true);
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
-};
-app.use(cors(corsOptions));
-// Handle CORS preflight (OPTIONS) for ALL /api routes – Express "/api/*" does not match /api/auth/login
-app.use((req, res, next) => {
-  if (req.method === "OPTIONS" && req.path.startsWith("/api")) {
-    const origin = req.headers.origin;
-    if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-    return res.sendStatus(204);
-  }
-  next();
-});
+}));
 app.use(express.json());
 
 const mongoUri = (process.env.MONGO_URI || "").trim();
