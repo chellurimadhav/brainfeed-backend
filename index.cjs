@@ -4,7 +4,6 @@ require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 const express = require("express");
 const multer = require("multer");
-const cors = require("cors");
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -12,6 +11,7 @@ const cloudinary = require("cloudinary").v2;
 const User = require("./models/User.cjs");
 const Admin = require("./models/Admin.cjs");
 const Post = require("./models/Post.cjs");
+const Page = require("./models/Page.cjs");
 
 const PORT = process.env.PORT || 3001;
 const JWT_SECRET = process.env.JWT_SECRET || "brainfeed-jwt-secret-change-in-production";
@@ -65,49 +65,71 @@ function writeArticles(articles) {
 
 const app = express();
 
-// CORS preflight FIRST – so OPTIONS always gets headers (Railway/proxies may not forward otherwise)
-app.use((req, res, next) => {
-  if (req.method !== "OPTIONS") return next();
+// ----- CORS (deployment-ready: no missing/invalid headers) -----
+// Set CORS_ORIGIN on Railway to your frontend URL, e.g. https://brainfeed-frontend.vercel.app
+const DEFAULT_ORIGINS = [
+  "https://brainfeed-frontend.vercel.app",
+  "http://localhost:5173",
+  "http://localhost:8080",
+  "http://127.0.0.1:5173",
+  "http://127.0.0.1:8080",
+];
+const allowedOrigins = [...DEFAULT_ORIGINS];
+const envOrigins = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "").trim();
+if (envOrigins) {
+  envOrigins.split(",").forEach((o) => {
+    const s = o.trim();
+    if (s && !allowedOrigins.includes(s)) allowedOrigins.push(s);
+  });
+}
+const defaultOrigin = allowedOrigins[0];
+
+function setCorsHeaders(req, res) {
   const origin = req.headers.origin;
-  if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
+  const value = (origin && allowedOrigins.includes(origin)) ? origin : defaultOrigin;
+  res.setHeader("Access-Control-Allow-Origin", value);
+  res.setHeader("Access-Control-Allow-Credentials", "true");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  res.setHeader("Access-Control-Allow-Credentials", "true");
-  return res.sendStatus(204);
+  res.setHeader("Vary", "Origin");
+}
+
+app.use((req, res, next) => {
+  setCorsHeaders(req, res);
+  if (req.method === "OPTIONS") {
+    res.status(204).end();
+    return;
+  }
+  next();
 });
 
-// CORS for non-OPTIONS: allow frontend. Set CORS_ORIGIN on Railway to https://brainfeed-frontend.vercel.app
-const corsOrigin = (process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "").trim();
-const allowedOrigins = corsOrigin
-  ? corsOrigin.split(",").map((o) => o.trim()).filter(Boolean)
-  : ["https://brainfeed-frontend.vercel.app", "http://localhost:5173", "http://localhost:8080"];
-app.use(cors({
-  origin: (origin, cb) => {
-    if (!origin || allowedOrigins.length === 0) return cb(null, true);
-    if (allowedOrigins.includes(origin)) return cb(null, true);
-    return cb(null, true);
-  },
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-}));
 app.use(express.json());
 
 const mongoUri = (process.env.MONGO_URI || "").trim();
 
-// Health check: verify MongoDB and Cloudinary config (no auth required)
-app.get("/api/health", (req, res) => {
-  const mongoConnected = mongoose.connection.readyState === 1;
+// Health check: MongoDB reachable + Cloudinary config (no auth required). Use for monitoring/backup checks.
+app.get("/api/health", async (req, res) => {
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
   const cloudinaryConfigured = Boolean(
     cloudName &&
     process.env.CLOUDINARY_API_KEY &&
     process.env.CLOUDINARY_API_SECRET
   );
+  let mongoStatus = "not connected";
+  if (mongoose.connection.readyState === 1) {
+    try {
+      await mongoose.connection.db.admin().ping();
+      mongoStatus = "connected";
+    } catch (e) {
+      mongoStatus = "ping failed";
+    }
+  }
+  const ok = mongoStatus === "connected" && cloudinaryConfigured;
   res.json({
-    ok: mongoConnected && cloudinaryConfigured,
-    mongo: mongoConnected ? "connected" : "not connected",
+    ok,
+    mongo: mongoStatus,
     cloudinary: cloudinaryConfigured ? "configured" : "missing env vars",
+    database: mongoose.connection.readyState === 1 ? mongoose.connection.db?.databaseName || "Brainfeed" : null,
   });
 });
 
@@ -123,8 +145,15 @@ function startServer() {
   });
 }
 
+// MongoDB connection options: resilient for deployment, fail fast if DB unreachable
+const mongooseOptions = {
+  serverSelectionTimeoutMS: 10000,
+  maxPoolSize: 10,
+  retryWrites: true,
+};
+
 if (mongoUri) {
-  mongoose.connect(mongoUri)
+  mongoose.connect(mongoUri, mongooseOptions)
     .then((conn) => {
       const dbName = conn.connection?.db?.databaseName || "Brainfeed";
       console.log("MongoDB connected to database:", dbName);
@@ -293,6 +322,69 @@ app.get("/api/admin/me", adminAuthMiddleware, async (req, res) => {
   }
 });
 
+// ----- Admin backup (MongoDB + Cloudinary URL list; works for Atlas and self-hosted) -----
+function collectCloudinaryUrls(posts) {
+  const seen = new Set();
+  const urls = [];
+  for (const post of posts || []) {
+    if (post.featuredImageUrl && !seen.has(post.featuredImageUrl)) {
+      seen.add(post.featuredImageUrl);
+      urls.push({ url: post.featuredImageUrl, type: "featured" });
+    }
+    const gallery = post.media?.gallery || [];
+    for (const u of gallery) {
+      if (u && !seen.has(u)) {
+        seen.add(u);
+        urls.push({ url: u, type: "gallery" });
+      }
+    }
+    if (post.media?.videoUrl && post.media.videoUrl.startsWith("http")) {
+      if (!seen.has(post.media.videoUrl)) {
+        seen.add(post.media.videoUrl);
+        urls.push({ url: post.media.videoUrl, type: "video" });
+      }
+    }
+    if (post.media?.audioUrl && post.media.audioUrl.startsWith("http")) {
+      if (!seen.has(post.media.audioUrl)) {
+        seen.add(post.media.audioUrl);
+        urls.push({ url: post.media.audioUrl, type: "audio" });
+      }
+    }
+  }
+  return urls;
+}
+
+app.get("/api/admin/backup", adminAuthMiddleware, async (req, res) => {
+  try {
+    const [users, admins, posts, pages] = await Promise.all([
+      User.find().lean(),
+      Admin.find().lean(),
+      Post.find().lean(),
+      Page.find().lean(),
+    ]);
+    const dbName = mongoose.connection.db?.databaseName || "Brainfeed";
+    const cloudinaryUrls = collectCloudinaryUrls(posts);
+    const backup = {
+      backupAt: new Date().toISOString(),
+      database: dbName,
+      users,
+      admins,
+      posts,
+      pages,
+      cloudinaryUrls,
+    };
+    if (req.query.download === "1" || req.query.download === "true") {
+      res.setHeader("Content-Disposition", `attachment; filename="brainfeed-backup-${Date.now()}.json"`);
+      res.setHeader("Content-Type", "application/json");
+      res.send(JSON.stringify(backup, null, 2));
+      return;
+    }
+    res.json(backup);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Backup failed" });
+  }
+});
+
 // ----- Admin posts CRUD -----
 const postMediaFields = [
   { name: "featuredImage", maxCount: 1 },
@@ -437,6 +529,114 @@ app.delete("/api/admin/posts/:id", adminAuthMiddleware, async (req, res) => {
   }
 });
 
+// ----- Admin pages CRUD (WordPress-style static pages) -----
+function slugify(text) {
+  return String(text)
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "page";
+}
+
+app.get("/api/admin/pages", adminAuthMiddleware, async (req, res) => {
+  try {
+    const pages = await Page.find().sort({ order: 1, title: 1 }).lean();
+    res.json(pages);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to load pages" });
+  }
+});
+
+app.post("/api/admin/pages", adminAuthMiddleware, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const title = String(body.title || "").trim();
+    if (!title) return res.status(400).json({ error: "Title is required" });
+    let slug = String(body.slug || "").trim() || slugify(title);
+    slug = slugify(slug) || "page";
+    const existing = await Page.findOne({ slug });
+    if (existing) {
+      let suffix = 1;
+      while (await Page.findOne({ slug: slug + "-" + suffix })) suffix++;
+      slug = slug + "-" + suffix;
+    }
+    const parentId = body.parent ? body.parent : null;
+    const order = Number(body.order) ?? 0;
+    const page = await Page.create({
+      title,
+      slug,
+      content: String(body.content || "").trim(),
+      parent: parentId || null,
+      order,
+    });
+    res.status(201).json(page);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to create page" });
+  }
+});
+
+app.get("/api/admin/pages/:id", adminAuthMiddleware, async (req, res) => {
+  try {
+    const page = await Page.findById(req.params.id).lean();
+    if (!page) return res.status(404).json({ error: "Page not found" });
+    res.json(page);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to load page" });
+  }
+});
+
+app.patch("/api/admin/pages/:id", adminAuthMiddleware, async (req, res) => {
+  try {
+    const page = await Page.findById(req.params.id);
+    if (!page) return res.status(404).json({ error: "Page not found" });
+    const body = req.body || {};
+    if (body.title !== undefined) page.title = String(body.title).trim();
+    if (body.slug !== undefined) {
+      const raw = String(body.slug).trim();
+      page.slug = raw ? slugify(raw) : slugify(page.title);
+    }
+    if (body.content !== undefined) page.content = String(body.content).trim();
+    if (body.parent !== undefined) page.parent = body.parent || null;
+    if (body.order !== undefined) page.order = Number(body.order) ?? 0;
+    await page.save();
+    res.json(page);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to update page" });
+  }
+});
+
+app.delete("/api/admin/pages/:id", adminAuthMiddleware, async (req, res) => {
+  try {
+    const page = await Page.findByIdAndDelete(req.params.id);
+    if (!page) return res.status(404).json({ error: "Page not found" });
+    res.json({ deleted: true });
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to delete page" });
+  }
+});
+
+// ----- Public pages (by slug for menus and single page view) -----
+app.get("/api/pages", async (req, res) => {
+  try {
+    const pages = await Page.find().sort({ order: 1, title: 1 }).select("title slug parent order").lean();
+    res.json(pages);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to load pages" });
+  }
+});
+
+app.get("/api/pages/slug/:slug", async (req, res) => {
+  try {
+    const page = await Page.findOne({ slug: req.params.slug }).lean();
+    if (!page) return res.status(404).json({ error: "Page not found" });
+    res.json(page);
+  } catch (e) {
+    res.status(500).json({ error: e.message || "Failed to load page" });
+  }
+});
+
 // ----- Public posts (News & Blog) -----
 app.get("/api/posts/news", async (req, res) => {
   try {
@@ -500,5 +700,20 @@ app.get("/api/articles", async (req, res) => {
     );
   } catch (e) {
     res.status(500).json({ error: e.message || "Failed to load articles" });
+  }
+});
+
+// 404
+app.use((req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+// Global error handler – always send valid CORS so browser does not block
+app.use((err, req, res, next) => {
+  setCorsHeaders(req, res);
+  if (!res.headersSent) {
+    res.status(500).json({ error: err.message || "Internal server error" });
+  } else {
+    next(err);
   }
 });
