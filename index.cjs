@@ -15,6 +15,7 @@ const Page = require("./models/Page.cjs");
 
 const PORT = process.env.PORT || 3001;
 const JWT_SECRET = process.env.JWT_SECRET || "brainfeed-jwt-secret-change-in-production";
+const isProduction = process.env.NODE_ENV === "production";
 const DATA_DIR = path.join(__dirname, "data");
 const ARTICLES_PATH = path.join(DATA_DIR, "articles.json");
 
@@ -65,6 +66,9 @@ function writeArticles(articles) {
 
 const app = express();
 
+// Trust first proxy (Railway, Vercel, etc.) so X-Forwarded-* and client IP are correct
+app.set("trust proxy", 1);
+
 // ----- CORS (deployment-ready: no missing/invalid headers) -----
 // Set CORS_ORIGIN on Railway to your frontend URL, e.g. https://brainfeed-frontend.vercel.app
 const DEFAULT_ORIGINS = [
@@ -86,6 +90,7 @@ const defaultOrigin = allowedOrigins[0];
 
 function setCorsHeaders(req, res) {
   const origin = req.headers.origin;
+  // Allow request origin if in list; else use default (so header is always set and valid)
   const value = (origin && allowedOrigins.includes(origin)) ? origin : defaultOrigin;
   res.setHeader("Access-Control-Allow-Origin", value);
   res.setHeader("Access-Control-Allow-Credentials", "true");
@@ -107,36 +112,51 @@ app.use(express.json());
 
 const mongoUri = (process.env.MONGO_URI || "").trim();
 
-// Health check: MongoDB reachable + Cloudinary config (no auth required). Use for monitoring/backup checks.
+// Root – so deployed URL works for quick checks (CORS applied by middleware)
+app.get("/", (req, res) => {
+  res.json({ ok: true, api: "Brainfeed API", health: "/api/health" });
+});
+
+// Health check: MongoDB reachable + Cloudinary config (no auth required). Never throws 500.
 app.get("/api/health", async (req, res) => {
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
-  const cloudinaryConfigured = Boolean(
-    cloudName &&
-    process.env.CLOUDINARY_API_KEY &&
-    process.env.CLOUDINARY_API_SECRET
-  );
-  let mongoStatus = "not connected";
-  if (mongoose.connection.readyState === 1) {
-    try {
-      await mongoose.connection.db.admin().ping();
-      mongoStatus = "connected";
-    } catch (e) {
-      mongoStatus = "ping failed";
+  try {
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
+    const cloudinaryConfigured = Boolean(
+      cloudName &&
+      process.env.CLOUDINARY_API_KEY &&
+      process.env.CLOUDINARY_API_SECRET
+    );
+    let mongoStatus = "not connected";
+    let databaseName = null;
+    if (mongoose.connection.readyState === 1 && mongoose.connection.db) {
+      try {
+        await mongoose.connection.db.admin().ping();
+        mongoStatus = "connected";
+        databaseName = mongoose.connection.db.databaseName || "Brainfeed";
+      } catch (e) {
+        mongoStatus = "ping failed";
+      }
     }
+    const ok = mongoStatus === "connected" && cloudinaryConfigured;
+    res.json({
+      ok,
+      mongo: mongoStatus,
+      cloudinary: cloudinaryConfigured ? "configured" : "missing env vars",
+      database: databaseName,
+    });
+  } catch (e) {
+    console.error("Health check error:", e);
+    res.status(500).json({ ok: false, mongo: "error", cloudinary: "unknown", error: e.message });
   }
-  const ok = mongoStatus === "connected" && cloudinaryConfigured;
-  res.json({
-    ok,
-    mongo: mongoStatus,
-    cloudinary: cloudinaryConfigured ? "configured" : "missing env vars",
-    database: mongoose.connection.readyState === 1 ? mongoose.connection.db?.databaseName || "Brainfeed" : null,
-  });
 });
 
 function startServer() {
   const host = process.env.HOST || "0.0.0.0";
   app.listen(PORT, host, () => {
     console.log(`Brainfeed API running on http://${host}:${PORT}`);
+    if (isProduction && (!process.env.JWT_SECRET || process.env.JWT_SECRET === "brainfeed-jwt-secret-change-in-production")) {
+      console.warn("WARNING: Set JWT_SECRET in production (e.g. on Railway) for secure tokens.");
+    }
     if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD) {
       console.warn("Admin login: ADMIN_EMAIL or ADMIN_PASSWORD not set in .env – admin login may fail.");
     } else {
@@ -233,6 +253,9 @@ app.post("/api/auth/signup", async (req, res) => {
 
 app.post("/api/auth/login", async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({ error: "Database not connected. Check MONGO_URI and try again." });
+    }
     const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: "Email and password are required" });
@@ -244,6 +267,7 @@ app.post("/api/auth/login", async (req, res) => {
     const token = jwt.sign({ userId: user._id.toString() }, JWT_SECRET, { expiresIn: "7d" });
     res.json({ user: user.toJSON(), token });
   } catch (e) {
+    console.error("Auth login error:", e);
     res.status(500).json({ error: e.message || "Login failed" });
   }
 });
@@ -280,6 +304,9 @@ app.patch("/api/auth/profile", authMiddleware, async (req, res) => {
 // ----- Admin auth -----
 app.post("/api/admin/login", async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({ error: "Database not connected. Check MONGO_URI and try again." });
+    }
     const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: "Email and password are required" });
@@ -308,6 +335,7 @@ app.post("/api/admin/login", async (req, res) => {
     const token = jwt.sign({ adminId: admin._id.toString() }, JWT_SECRET, { expiresIn: "7d" });
     res.json({ admin: admin.toJSON(), token });
   } catch (e) {
+    console.error("Admin login error:", e);
     res.status(500).json({ error: e.message || "Login failed" });
   }
 });
@@ -384,6 +412,8 @@ app.get("/api/admin/backup", adminAuthMiddleware, async (req, res) => {
     res.status(500).json({ error: e.message || "Backup failed" });
   }
 });
+
+// (gallery APIs were removed)
 
 // ----- Admin posts CRUD -----
 const postMediaFields = [
@@ -703,13 +733,15 @@ app.get("/api/articles", async (req, res) => {
   }
 });
 
-// 404
+// 404 – set CORS so cross-origin clients get a valid response
 app.use((req, res) => {
+  setCorsHeaders(req, res);
   res.status(404).json({ error: "Not found" });
 });
 
 // Global error handler – always send valid CORS so browser does not block
 app.use((err, req, res, next) => {
+  console.error("Unhandled error:", err);
   setCorsHeaders(req, res);
   if (!res.headersSent) {
     res.status(500).json({ error: err.message || "Internal server error" });
